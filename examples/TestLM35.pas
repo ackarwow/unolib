@@ -33,7 +33,7 @@ begin
     //T=V*100
     //formula: ((ADC*5.0)/1024.0)*100 = ADC*0.48828125
 
-    fTemp:=Fix16Mul(IntToFix16(iVal), StrToFix16('0.48828'));
+    fTemp:=Fix16Mul(IntToFix16(iVal), $7D00{=0.48828});
     Fix16ToStr(fTemp, 2, s);
     LC.Write(s);
 

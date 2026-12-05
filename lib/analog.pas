@@ -9,9 +9,24 @@ unit analog;
 {
   Based on Arduino library source
   ported to Pascal by Andrzej Karwowski 2021
+
+  Changes:
+
+  v2
+  - AnalogWrite: pins without PWM (NOT_ON_TIMER) are set LOW for values < 128
+    and HIGH otherwise, as in Arduino (previously nothing happened)
+  - uses timer: ADC and PWM timers are initialized in timer unit initialization,
+    so AnalogRead/AnalogWrite work also when the program does not use timer
+  - DEFAULT, INTERNAL and EXTERNAL constants for AnalogReference moved to interface
 }
 
 interface
+
+const
+  // analog reference modes for AnalogReference (ATmega328P)
+  DEFAULT = 1;  // AVCC (5 V), external capacitor at AREF pin
+  INTERNAL = 3; // internal 1.1 V reference
+  EXTERNAL = 0; // voltage applied to AREF pin
 
 procedure AnalogReference(const aMode: UInt8);
 function AnalogRead(aPin: UInt8): integer;
@@ -20,11 +35,8 @@ procedure AnalogWrite(const aPin: UInt8; aVal: integer);
 implementation
 
 uses
-  defs, digital;
-
-const
-  DEFAULT = 1;
-  EXTERNAL = 0;
+  defs, digital,
+  timer; // initialization of timer unit enables ADC and configures PWM timers
 
 var
   analog_reference: UInt8 = DEFAULT; public;
@@ -123,8 +135,7 @@ begin
           Sbi(@TCCR2A, COM2B1);
           OCR2B:= aVal; // set pwm duty
         end;
-      NOT_ON_TIMER:;
-      else
+      else // NOT_ON_TIMER: no PWM on this pin
         begin
   	  if (aVal < 128) then
             DigitalWrite(aPin, LOW)

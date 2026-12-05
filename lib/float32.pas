@@ -17,6 +17,20 @@ unit float32;
     Float32Int, Float32Log2, Float32IntPow
   - and all routines for TFloat32 type
 
+  04.12.2026: workarounds for FPC AVR peephole optimizer bugs (-O1 and higher,
+              confirmed in FPC 3.3.1 9cc48239 used by AVRPascal 3.9):
+              - InternalFloat32ToStr: LeadingZeroCnt computed in Int16
+                ('LeadingZeroCnt>0' was compiled as '>=0'); affects Float32ToStr,
+                Float32ToStrE, TFloat32.ToString, TFloat32.ToStringE
+              - Float32Log2: single constant $004AFB0D instead of + $3f800000 - $3f3504f3
+                ('add' dropped before 'adc', wrong carry); affects Float32Ln, Float32Log10
+              - Float32Pow: typed constant C_00400000 in t_h calculation (same bug)
+  05.12.2026: - Float32ToStr, Float32ToStrE: -0 is printed as 0 (was 'Sub')
+              - Float32ToStrE: zero is printed in scientific notation (0.0E+000),
+                as other numbers (was e.g. '0.00')
+              - InternalFloat32ToStr is no longer inline: Float32ToStr + Float32ToStrE
+                take 5.2 KB of flash instead of 12.7 KB
+
 }
 
 interface
@@ -74,7 +88,11 @@ function Float32Test(const f1, f2: TRawFloat32): TRawFloat32;
 function Float32Pow(const f1, f2: TRawFloat32): TRawFloat32;
 function Float32Exp(const f1: TRawFloat32): TRawFloat32;
 
-function IsNegative(const aValue: TRawFloat32): boolean;
+function Float32IsNegative(const aValue: TRawFloat32): boolean;
+function Float32IsNaN(const aValue: TRawFloat32): boolean;
+function Float32IsInfinity(const aValue: TRawFloat32): boolean;
+function Float32IsFinite(const aValue: TRawFloat32): boolean;
+function Float32IsZero(const aValue: TRawFloat32): boolean;
 
 { TFloat32 }
 
@@ -256,12 +274,12 @@ begin
   Result:=f1 xor $80000000;
 end;
 
-function IsFinite(const aValue: TRawFloat32): boolean;
+function Float32IsFinite(const aValue: TRawFloat32): boolean;
 begin
   Result:=RawExponent(aValue) <> 255;
 end;
 
-function IsInfinity(const aValue: TRawFloat32): boolean;
+function Float32IsInfinity(const aValue: TRawFloat32): boolean;
 begin
   Result:=(aValue and $7FFFFFFF) = $7F800000;
 end;
@@ -276,14 +294,14 @@ begin
   Result:=aValue=RawPositiveInfinity;
 end;
 
-function IsZero(const aValue: TRawFloat32): boolean;
+function Float32IsZero(const aValue: TRawFloat32): boolean;
 begin
   Result:=(aValue and $7FFFFFFF) = 0;
 end;
 
-function IsNAN(const aValue: TRawFloat32): boolean;
+function Float32IsNAN(const aValue: TRawFloat32): boolean;
 begin
-  Result:=(RawExponent(aValue) = 255) and not IsInfinity(aValue);
+  Result:=(RawExponent(aValue) = 255) and not Float32IsInfinity(aValue);
 end;
 
 function IsSubnormal(const aValue: TRawFloat32): boolean;
@@ -296,7 +314,7 @@ begin
   Result:=(aValue and $80000000) = 0;
 end;
 
-function IsNegative(const aValue: TRawFloat32): boolean;
+function Float32IsNegative(const aValue: TRawFloat32): boolean;
 begin
   Result:=(aValue and $80000000) <> 0;
 end;
@@ -312,7 +330,7 @@ end;
 function InternalAdd(const f1, f2: TRawFloat32): TRawFloat32;
 var
   rawExp1, rawExp2: UInt8;
-  deltaExp: Int32;
+  deltaExp: Int16;
   man1, man2, man, rawExp, msbIndex, absMan, amount, shift: Int32;
   sign1, sign2, raw: UInt32;
 
@@ -332,13 +350,13 @@ begin
       if (rawExp2 <> 0) then
       begin
         //http://graphics.stanford.edu/~seander/bithacks.html#ConditionalNegate
-        {$R-}
+        {$push}{$R-}
         {*}sign1:= UInt32(Int64(f1s) shr 31); ////HERE cast to Int64
         man1:= Int32(((RawMantissa(f1) or $800000) xor sign1) - sign1);
 
         sign2:= UInt32(Int64(f2s) shr 31); ////HERE cast to Int64
         man2:= Int32(((RawMantissa(f2) or $800000) xor sign2) - sign2);
-        {$R+}
+        {$pop}
       end
       else
       begin//Subnorm
@@ -351,14 +369,14 @@ begin
           rawExp1:= 1;
         deltaExp:= rawExp1 - rawExp2;
       end;
-      {$R-}
+      {$push}{$R-}
       //int man = (man1 << 6) + ((man2 << 6) >> deltaExp);
       man:= Int32(Int64(man1) shl 6) + Int32((Int64(man2) shl 6) shr deltaExp); //HERE cast to Int64
-      {$R+}
+      {$pop}
       absMan:= Abs(man);
       if (absMan = 0) then
         Exit(RawZero);  //                                          xor $80000000;
-      rawExp:= rawExp1 - 6;
+      rawExp:= Int32(rawExp1) - 6;
       shift:=clz(UInt32(absMan));
 
       amount:= normalizeAmounts[shift];
@@ -434,8 +452,13 @@ begin
   begin//SubNorm
     sign1:=RawSign(f1); //UInt32(Int32(f1) shr 31);
     rawMan1:= RawMantissa(f1);
-    if (rawMan1 = 0) and IsFinite(f2) then
-      Exit((f1 xor f2) and SignMask);
+    if (rawMan1 = 0) then
+    begin
+      if Float32IsFinite(f2) then // 0 * x
+        Exit((f1 xor f2) and SignMask)
+      else // 0 * Infinity, 0 * NaN
+        Exit(RawNaN);
+    end;
     rawExp1:= 1;
     while ((rawMan1 and $800000) = 0) do
     begin
@@ -454,9 +477,9 @@ begin
   begin//Non finite
     if (f1 = RawPositiveInfinity) then
     begin
-      if IsZero(f2) then
+      if Float32IsZero(f2) then
         Exit(RawNaN);
-      if IsNaN(f2) then
+      if Float32IsNaN(f2) then
         Exit(f2);
       if (Int32(f2) >= 0) then
         Exit(RawPositiveInfinity)
@@ -465,9 +488,9 @@ begin
     end
     else if (f1 = RawNegativeInfinity) then
     begin
-      if IsZero(f2) then
+      if Float32IsZero(f2) then
         Exit(RawNaN);
-      if IsNaN(f2) then
+      if Float32IsNaN(f2) then
         Exit(f2);
       if (Int32(f2) < 0) then
         Exit(RawPositiveInfinity)
@@ -484,12 +507,12 @@ begin
     rawMan2:= RawMantissa(f2);
     if (rawMan2 = 0) then
     begin
-      if IsFinite(f1) then // f1 * 0
+      if Float32IsFinite(f1) then // f1 * 0
         Exit((f1 xor f2) and SignMask)
       else // Infinity * 0, NaN * 0
         Exit(RawNaN);
     end;
-    shift:= clz(rawMan2 and $F00ffffff) - 8;
+    shift:= clz(rawMan2 and $00ffffff) - 8;
     rawMan2:=rawMan2 shl shift;
     rawExp2:= 1 - shift;
 
@@ -505,7 +528,7 @@ begin
   begin //Non finite
     if (f2 = RawPositiveInfinity) then
     begin
-      if IsZero(f1) then
+      if Float32IsZero(f1) then
         Exit(RawNaN);
       if (Int32(f1) >= 0) then
         Exit(RawPositiveInfinity)
@@ -514,7 +537,7 @@ begin
     end
     else if (f2 = RawNegativeInfinity) then
     begin
-      if IsZero(f1) then
+      if Float32IsZero(f1) then
         Exit(RawNaN);
       if (int32(f1) < 0) then
         Exit(RawPositiveInfinity)
@@ -544,7 +567,7 @@ begin
   begin //Subnorms/Underflow
     if (rawExp <= -24) then //Fixme - check correct value
       Exit(sign);
-    absMan:=absMan shr -rawExp + 1;
+    absMan:=absMan shr (-rawExp + 1);
     rawExp:= 0;
   end;
 
@@ -579,7 +602,7 @@ var
   sign1, sign2: UInt32;
   val1, val2: Int32;
 begin
-  if (IsNaN(f1) and IsNaN(f2)) then
+  if (Float32IsNaN(f1) and Float32IsNaN(f2)) then
     Exit(0);
 
   sign1:= RawSign(f1);// UInt32(Int32(f1) shr 31);
@@ -599,7 +622,7 @@ var
   shift, man, rawExp: Int32;
   longMan: Int64;
 begin
-  if (IsNAN(f1) or IsNAN(f2)) then
+  if (Float32IsNAN(f1) or Float32IsNAN(f2)) then
     Exit(RawNAN);
 
   rawExp1:=RawExponent(f1);
@@ -610,7 +633,7 @@ begin
     rawMan1:= int32(RawMantissa(f1));
     if (rawMan1 = 0) then
     begin
-        if IsZero(f2) then // 0 / 0
+        if Float32IsZero(f2) then // 0 / 0
           Exit(RawNaN)
         else  // 0 / f
           Exit((f1 xor f2) and SignMask);
@@ -631,25 +654,11 @@ begin
   end
   else
   begin
-    // Non finite
-    if (f1 = RawPositiveInfinity) then
-    begin
-      if (IsZero(f2)) then // Infinity / 0
-        Exit(RawPositiveInfinity);
-
-      // +-Infinity / Infinity
+    // Non finite: f1 = +-Infinity (NaN handled above)
+    if (RawExponent(f2) = 255) then // +-Infinity / +-Infinity
       Exit(RawNaN);
-    end
-    else if (f1 = RawNegativeInfinity) then
-    begin
-      if IsZero(f2) then // -Infinity / 0
-        Exit(RawNegativeInfinity);
-
-      // -Infinity / +-Infinity
-      Exit(RawNaN);
-    end
-    else // NaN
-      Exit(f1);
+    // +-Infinity / f (also f = +-0)
+    Exit(((f1 xor f2) and SignMask) or RawPositiveInfinity);
   end;
 
   rawExp2:= RawExponent(f2);
@@ -676,29 +685,9 @@ begin
   end
   else
   begin
-    // Non finite
-    if (f2 = RawPositiveInfinity) then
-    begin
-      if IsZero(f1) then // 0 / Infinity
-        Exit(RawZero);
-
-      if (Int32(f1) >= 0) then // f / Infinity
-        Exit(RawPositiveInfinity)
-      else // -f / Infinity
-        Exit(RawNegativeInfinity);
-    end
-    else if (f2 = RawNegativeInfinity) then
-    begin
-      if IsZero(f1) then // 0 / -Infinity
-        Exit(SignMask);
-
-      if (Int32(f1) < 0) then // -f / -Infinity
-        Exit(RawPositiveInfinity)
-      else // f / -Infinity
-        Exit(RawNegativeInfinity);
-    end
-    else // NaN
-      Exit(f2);
+    // Non finite: f2 = +-Infinity, f1 finite (NaN handled above)
+    // f / +-Infinity = +-0
+    Exit((f1 xor f2) and SignMask);
   end;
 
   longMan:= (Int64(man1) shl MantissaBits) div Int64(man2);
@@ -745,13 +734,13 @@ begin
   ey:= Int32(uyi shr 23 and $ff);
   sx:= uxi and $80000000;
 
-  if ((uyi shl 1) = 0) or IsNaN(f2) or (ex = $ff) then
+  if ((uyi shl 1) = 0) or Float32IsNaN(f2) or (ex = $ff) then
     Exit(Float32Div(Float32Mul(f1, f2), Float32Mul(f1, f2))); //return (x * y) / (x * y);
 
   if (uxi shl 1) <= (uyi shl 1) then
   begin
     if (uxi shl 1) = (uyi shl 1) then //return 0.0 * x;
-      Exit(RawZero);
+      Exit(sx);
 
     Exit(f1);
   end;
@@ -762,7 +751,7 @@ begin
     i:= uxi shl 9;
     while (i shr 31 = 0) do
     begin
-      Inc(ex);
+      Dec(ex);
       i:=i shl 1;
     end;
 
@@ -779,7 +768,7 @@ begin
     i:= uyi shl 9;
     while (i shr 31 = 0) do
     begin
-      Inc(ey);
+      Dec(ey);
       i:=i shl 1;
     end;
 
@@ -798,7 +787,7 @@ begin
     if (i shr 31 = 0) then
     begin
       if (i = 0) then //return 0.0 * x;
-        Exit (RawZero);
+        Exit(sx);
 
       uxi:= i;
     end;
@@ -812,7 +801,7 @@ begin
   if (i shr 31 = 0) then
   begin
     if (i = 0) then //return 0.0 * x;
-      Exit (RawZero);
+      Exit(sx);
 
     uxi:= i;
   end;
@@ -836,11 +825,22 @@ begin
   Result:=uxi;
 end;
 
+// truncates toward zero; out of Int32 range the result saturates
+// (NaN -> 0, >= 2^31 -> 2147483647, <= -2^31 -> -2147483648)
 function Float32ToInt(const f: TRawFloat32): Int32;
 var
   shift: Int32;
   mantissa, value: Int32;
 begin
+  if Float32IsNaN(f) then
+    Exit(0);
+  if (RawExponent(f) >= 127 + 31) then // |f| >= 2^31 or Infinity
+  begin
+    if Float32IsNegative(f) then
+      Exit(Int32($80000000))
+    else
+      Exit($7FFFFFFF);
+  end;
   if (Exponent(f) < 0) then
     Exit(0);
 
@@ -851,10 +851,12 @@ begin
   else
     value:=mantissa shr shift;
 
+  {$push}{$R-}{$Q-} // -(-2147483648) wraps to itself, which is the correct result
   if IsPositive(f) then
     Result:=value
   else
     Result:=-value;
+  {$pop}
 end;
 
 function IntToFloat32(const value: Int32):TRawFloat32;
@@ -905,7 +907,7 @@ begin
   if ((UInt32(ix) and $7f800000) = $7f800000) then
   begin
     //return x * x + x; /* sqrt(NaN)=NaN, sqrt(+inf)=+inf, sqrt(-inf)=sNaN */
-    if (IsNaN(f1) or IsNegativeInfinity(f1)) then
+    if (Float32IsNaN(f1) or IsNegativeInfinity(f1)) then
       Exit(RawNAN)
     else // if (x.IsPositiveInfinity())
       Exit(RawPositiveInfinity);
@@ -995,7 +997,7 @@ function Float32Abs(const f1: TRawFloat32): TRawFloat32;
 var
   f1s: Int32 absolute f1;
 begin
-  if (RawExponent(f1) <> 255) or IsInfinity(f1) then // added by AK
+  if (RawExponent(f1) <> 255) or Float32IsInfinity(f1) then // added by AK
     Result := Int32(Int64(f1s) and $7FFFFFFF)
   else
     Result:=f1; // Leave NaN untouched
@@ -1004,28 +1006,37 @@ end;
 // *******************
 // ***** Inverse *****
 // *******************
+// returns 1/f1 (the previous version only changed the sign, see Float32Neg)
 function Float32Inv(const f1: TRawFloat32): TRawFloat32;
-var
-  //f1s: Int32 absolute f1;
-  s: UInt8;
-  f: TRawFloat32;
 begin
-  //Result := Int32($7F000000 - Int64(f1s));
-  f:=f1;
-  s:=TRawFloat32Rec(f).sign;
-  if s=0 then s:=1 else s:=0;
-  TRawFloat32Rec(f).sign:=s;
-  Result:=f;
+  Result:=Float32Div(RawOne, f1);
 end;
 
 // *******************************
 // ***** Inverse Square Root *****
 // *******************************
+// fast 1/sqrt(f1): magic constant estimate + one Newton step, relative error < 0.18%
 function Float32InvSqrt(const f1: TRawFloat32): TRawFloat32;
+const
+  ThreeHalfs: TRawFloat32 = $3FC00000; // 1.5
+  Half: TRawFloat32 = $3F000000;       // 0.5
 var
-  f1s: Int32 absolute f1;
+  y: TRawFloat32;
 begin
-  Result := $5F375A86 - (f1s shr 1);
+  if Float32IsNaN(f1) then
+    Exit(f1);
+  if Float32IsZero(f1) then // 1/sqrt(+-0) = +-Infinity
+    Exit((f1 and SignMask) or RawPositiveInfinity);
+  if Float32IsNegative(f1) then // 1/sqrt(negative) is undefined
+    Exit(RawNaN);
+  if Float32IsInfinity(f1) then // 1/sqrt(+Infinity) = 0
+    Exit(RawZero);
+  if IsSubnormal(f1) then // the estimate does not work for subnormal numbers
+    Exit(Float32Div(RawOne, Float32Sqrt(f1)));
+
+  y:= $5F375A86 - (f1 shr 1); // initial estimate
+  // y = y * (1.5 - 0.5 * x * y * y)
+  Result:= Float32Mul(y, Float32Sub(ThreeHalfs, Float32Mul(Float32Mul(Half, f1), Float32Mul(y, y))));
 end;
 
 function Float32Deg2Rad(const f1: TRawFloat32): TRawFloat32;
@@ -1040,7 +1051,11 @@ end;
 
 function Float32Int(const f1: TRawFloat32): TRawFloat32;
 begin
- exit((IntToFloat32(Float32ToInt(f1))));
+  if RawExponent(f1) >= 150 then // |f1| >= 2^23, Infinity or NaN: no fractional bits
+    Exit(f1);
+  Result:=IntToFloat32(Float32ToInt(f1));
+  if Result = RawZero then // keep sign of zero: Int(-0.5) = -0
+    Result:=f1 and SignMask;
 end;
 
 type
@@ -1074,12 +1089,30 @@ var
 	AB, Theta: TRawFloat32;
  Quad: uint16;
 begin
+	// sin/cos of Infinity or NaN is NaN
+	if ((f1 and $7F800000) = $7F800000) then
+	begin
+		Result.Si := RawNaN;
+		Result.Co := RawNaN;
+		Exit;
+	end;
+
+	// small angles: sin(x) = x, cos(x) = 1 within single precision for |x| < 2^-12
+	// (also gives exact sin(+-0) = +-0, cos(0) = 1; CORDIC residual ~2E-8 would dominate here)
+	if ((f1 and $7FFFFFFF) < $39800000) then
+	begin
+		Result.Si := f1;
+		Result.Co := $3F800000; // 1.0
+		Exit;
+	end;
+
 	AB := Float32Int(Float32Div(f1, D360));
 	Theta := Float32Sub(f1, Float32Mul(AB, D360));  // 0 to 2PI  (0 to 360)
 
 	if((Theta and $80000000) = $80000000) then Theta := Float32Add(Theta, D360);
- Quad := Float32ToInt(Float32Div(Theta, D90)) Mod 4;
- Theta := Float32Sub(Theta, Float32Mul(IntToFloat32(Quad), D90));
+  Quad := Float32ToInt(Float32Div(Theta, D90)); // 0..4 (4 if Theta >= 2PI after rounding)
+  Theta := Float32Sub(Theta, Float32Mul(IntToFloat32(Quad), D90));
+  Quad := Quad Mod 4;
 
 	Co := K;
 	Si := $0; // O.0
@@ -1217,7 +1250,7 @@ begin
    exit(RawZero);
 
  // reduce x into [sqrt(2)/2, sqrt(2)]
- ix := ix + $3f800000 - $3f3504f3;
+ ix := ix + $004AFB0D; // = $3f800000 - $3f3504f3; one constant with non-zero low byte (works around FPC AVR peephole carry bug)
  k := k + Int32(ix shr 23) - $7f;
  ix := (ix and $007fffff) + $3f3504f3;
  ui := ix;
@@ -1432,93 +1465,16 @@ begin
   end;
 end;
 
-//warning: conversion does not work for scientific notation (eg. 1.23E-1)
-function TryStrToFloat32(const s: PChar; const len: UInt8; out rValue: TRawFloat32): boolean;
-const
-  FL_ANY       = $01; // any digit was readed
-  FL_DOT       = $02; // decimal '.' was
-  FL_OVERFLOW  = $04; // too many digits after the decimal '.'
+// exact conversion (rounded to nearest) of num.frac to TRawFloat32,
+// frac has deccnt decimal digits (deccnt <= 9), num + frac > 0
+function DecimalToRaw(num, frac: UInt32; deccnt: UInt8; sign: UInt8): TRawFloat32;
 var
-  mantissa, num, frac, fracmax, fracbin, fracbintail, tmpbin: UInt32;
+  mantissa, fracmax, fracbin, fracbintail, tmpbin: UInt32;
   numcnt, fraccnt: UInt8;
-  c: char;
-  shift, exp, deccnt: Int8;
-  flag, j: UInt8;
-  p: PChar;
-  sign: UInt8;
+  shift, exp: Int8;
+  j: UInt8;
 begin
-  //inspired by
-  //https://github.com/keith-packard/snek/blob/main/snek-atof.c
-
-  p:=s;
-  c:= p^;
-  Inc(p);
-
-  flag:= 0;
-  num:=0;
-  frac:=0;
   exp:= 0;
-  sign:= 0; //positive
-  deccnt:=0;
-  rValue:=0;
-
-  if c='+' then
-  begin
-    c:= p^;
-    Inc(p);
-  end
-  else if c='-' then
-  begin
-    sign:=1; //negative
-    c:= p^;
-    Inc(p);
-  end;
-
-  //find integer and fraction
-  while true do
-  begin
-    if (c in ['0'..'9']) then
-    begin
-      flag:=flag or FL_ANY;
-
-      if (flag and FL_OVERFLOW)=0 then
-      begin
-        if (flag and FL_DOT)>0 then
-        begin
-          if frac<=ULONG_MAX_DIV_10 then
-          begin
-            frac:=frac * 10 + (Ord(c)-Ord('0'));
-            Inc(deccnt);
-          end
-          else
-            flag:=flag or FL_OVERFLOW;
-        end
-        else
-        begin
-          if num<=ULONG_MAX_DIV_10 then
-            num:= num * 10 + (Ord(c)-Ord('0'))
-          else
-            flag:=flag or FL_OVERFLOW;
-        end
-      end;
-    end
-    else if ((c = '.') and ((flag and FL_DOT)=0)) then
-      flag:=flag or FL_DOT
-    else
-      Break;
-
-    c:= p^;
-    Inc(p);
-  end;
-
-  if ((flag and FL_OVERFLOW)>0) then Exit(false); //OVERFLOW
-
-  if (num=0) and (frac=0) then
-  begin
-    rValue:=RawZero;
-    Exit(true);
-  end;
-
   //inspired by
   //https://numeral-systems.com/ieee-754-converter/
 
@@ -1530,12 +1486,7 @@ begin
   fracbin:=0;
   fracbintail:=0;
 
-  Result:=RoundUpPow10(frac, deccnt, fracmax);
-  if not Result then
-  begin
-    flag:=flag or FL_OVERFLOW;
-    Exit(false);
-  end;
+  RoundUpPow10(frac, deccnt, fracmax); // deccnt <= 9, cannot overflow
 
   if frac>0 then
   begin
@@ -1558,11 +1509,21 @@ begin
     fraccnt:=j;
   end;
 
-  tmpbin:=fracbin shl (UINT32_BIT_SIZE-numcnt);
-  fracbintail:=fracbintail shr numcnt;
-  fracbintail:=fracbintail or tmpbin;
-
-  mantissa:=num or (fracbin shr numcnt);
+  // shifts by 32 are avoided: x86 masks the count (shift by 0), AVR shifts all bits out
+  if numcnt = 0 then
+    mantissa:=fracbin // no integer part, fraction fills the mantissa, tail unchanged
+  else if numcnt < UINT32_BIT_SIZE then
+  begin
+    tmpbin:=fracbin shl (UINT32_BIT_SIZE-numcnt);
+    fracbintail:=fracbintail shr numcnt;
+    fracbintail:=fracbintail or tmpbin;
+    mantissa:=num or (fracbin shr numcnt);
+  end
+  else
+  begin
+    fracbintail:=fracbin; // 32-bit integer part, whole fraction goes to the tail
+    mantissa:=num;
+  end;
 
   //shift binary to starting with 1
   shift:=0;
@@ -1575,7 +1536,176 @@ begin
 
   mantissa:=mantissa shr (UINT32_BIT_SIZE-MANTISSA_BIT_SIZE-1);
 
-  rValue:=(sign shl 31) or (UInt32(ExponentBias+exp) shl MantissaBits) or (mantissa and $7FFFFF);
+  Result:=(UInt32(sign) shl 31) or (UInt32(ExponentBias+exp) shl MantissaBits) or (mantissa and $7FFFFF);
+end;
+
+
+// decimal string -> TRawFloat32 (inspired by https://github.com/keith-packard/snek/blob/main/snek-atof.c)
+// syntax: [spaces][+|-]digits[(.|,)digits][(e|E)[+|-]digits][spaces]
+// - only the first len characters are used (#0 also ends the string)
+// - without exponent, integer part < 2^32 and up to 9 decimals: exact conversion (rounded to nearest)
+// - otherwise up to 10 significant digits are used and the value is scaled by a power of ten
+//   (exact if the result is an integer < 2^32 or has up to 9 decimals, else a few ULP of error)
+// - returns false for empty input, missing digits or characters left over; overflow gives +-Infinity and false
+function TryStrToFloat32(const s: PChar; const len: UInt8; out rValue: TRawFloat32): boolean;
+const
+  POW10: array[0..9] of UInt32 = (1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000);
+var
+  pos: UInt16;
+  c: char;
+  sign, dg: UInt8;
+  digits, dotSeen, expNeg, hasExp, intOvf, fracOvf: boolean;
+  sig, num, frac, tmp, inum, ifrac: UInt32;
+  ideccnt: UInt8;
+  E, ex: Int16;
+  k: Int16;
+  fits: boolean;
+
+  function Peek: char;
+  begin
+    if pos < len then
+      Result:=s[pos]
+    else
+      Result:=#0;
+  end;
+
+begin
+  rValue:=RawZero;
+  Result:=false;
+  pos:=0;
+  sign:=0;
+  sig:=0;
+  E:=0;
+  digits:=false;
+  dotSeen:=false;
+  hasExp:=false;
+  inum:=0; ifrac:=0; ideccnt:=0;   // integer part, fraction, number of decimals (plain notation)
+  intOvf:=false; fracOvf:=false;
+
+  c:=Peek;
+  while c=' ' do begin Inc(pos); c:=Peek; end;
+
+  if (c='+') or (c='-') then
+  begin
+    if c='-' then sign:=1;
+    Inc(pos); c:=Peek;
+  end;
+
+  // significand: digits beyond UInt32 capacity are dropped (integer part: scaled by E)
+  while true do
+  begin
+    if (c in ['0'..'9']) then
+    begin
+      digits:=true;
+      dg:=Ord(c)-Ord('0');
+      // plain notation: integer part and up to 9 decimals kept separately (exact path)
+      if not dotSeen then
+      begin
+        if (inum < ULONG_MAX_DIV_10) or ((inum = ULONG_MAX_DIV_10) and (dg <= 5)) then
+          inum:=inum*10+dg
+        else
+          intOvf:=true;
+      end
+      else if ideccnt < 9 then
+      begin
+        ifrac:=ifrac*10+dg;
+        Inc(ideccnt);
+      end
+      else
+        fracOvf:=true;
+      // significand and decimal exponent (general path)
+      if (sig < ULONG_MAX_DIV_10) or ((sig = ULONG_MAX_DIV_10) and (dg <= 5)) then
+      begin
+        sig:=sig*10+dg;
+        if dotSeen then Dec(E);
+      end
+      else if not dotSeen then
+        Inc(E);
+    end
+    else if ((c='.') or (c=',')) and not dotSeen then
+      dotSeen:=true
+    else
+      Break;
+    Inc(pos); c:=Peek;
+  end;
+
+  if not digits then
+    Exit(false);
+
+  // exponent
+  if (c='e') or (c='E') then
+  begin
+    hasExp:=true;
+    Inc(pos); c:=Peek;
+    expNeg:=false;
+    if (c='+') or (c='-') then
+    begin
+      expNeg:= c='-';
+      Inc(pos); c:=Peek;
+    end;
+    if not (c in ['0'..'9']) then
+      Exit(false);
+    ex:=0;
+    while (c in ['0'..'9']) do
+    begin
+      if ex < 1000 then
+        ex:=ex*10+(Ord(c)-Ord('0'));
+      Inc(pos); c:=Peek;
+    end;
+    if expNeg then E:=E-ex else E:=E+ex;
+  end;
+
+  while c=' ' do begin Inc(pos); c:=Peek; end;
+  if (c<>#0) then // characters left over
+    Exit(false);
+
+  Result:=true;
+  if sig=0 then
+  begin
+    rValue:=UInt32(sign) shl 31; // +-0
+    Exit;
+  end;
+
+  if not (hasExp or intOvf or fracOvf) then
+  begin
+    rValue:=DecimalToRaw(inum, ifrac, ideccnt, sign); // exact path, plain notation
+    Exit;
+  end;
+
+  if E>=0 then
+  begin
+    // exact if sig*10^E fits UInt32
+    tmp:=sig;
+    fits:=true;
+    k:=0;
+    while (k<E) and fits do
+    begin
+      if tmp <= ULONG_MAX_DIV_10 then
+        tmp:=tmp*10
+      else
+        fits:=false;
+      Inc(k);
+    end;
+    if fits then
+      rValue:=DecimalToRaw(tmp, 0, 0, sign)
+    else
+      rValue:=Float32Mul(DecimalToRaw(sig, 0, 0, sign), Float32IntPow(RawTen, E));
+  end
+  else if E>=-9 then
+  begin
+    num:=sig div POW10[-E];
+    frac:=sig mod POW10[-E];
+    rValue:=DecimalToRaw(num, frac, -E, sign);
+  end
+  else
+  begin
+    num:=sig div POW10[9];
+    frac:=sig mod POW10[9];
+    rValue:=Float32Div(DecimalToRaw(num, frac, 9, sign), Float32IntPow(RawTen, -Int32(E)-9));
+  end;
+
+  if Float32IsInfinity(rValue) then // overflow
+    Result:=false;
 end;
 
 function StrToFloat32(const s: PChar; const len: UInt8; out rerror: boolean): TRawFloat32;
@@ -1584,7 +1714,7 @@ begin
 end;
 
 //IncDigits parameter indicates an increasing of digits of the number by rounding (e.g. from 9.99 to 10.00)
-function InternalFloat32ToStr(const s: PChar; const maxlen, decplaces: UInt8; f: TRawFloat32; out IncDigits: boolean): UInt8; inline;
+function InternalFloat32ToStr(const s: PChar; const maxlen, decplaces: UInt8; f: TRawFloat32; out IncDigits: boolean): UInt8;
 var
   Val, Int, TenFrac: TRawFloat32;
   IntVal, FracVal, Tmp: Int32;
@@ -1607,7 +1737,7 @@ begin
     Exit(3);
   end;
 
-  if IsNan(f) then
+  if Float32IsNan(f) then
   begin
     //='NaN'#0
     s[0]:='N';
@@ -1617,7 +1747,7 @@ begin
     Exit(3);
   end;
 
-  if IsInfinity(f) then
+  if Float32IsInfinity(f) then
   begin
     //='Inf'#0
     s[0]:='I';
@@ -1627,12 +1757,25 @@ begin
     Exit(3);
   end;
 
+  if (f and $7FFFFFFF) = 0 then // -0 is printed as 0
+    f:=RawZero;
+
   if (f<>RawZero) and IsSubnormal(f) then
   begin
     //='Sub#0
     s[0]:='S';
     s[1]:='u';
     s[2]:='b';
+    s[3]:=#0;
+    Exit(3);
+  end;
+
+  if (RawExponent(f) >= 127 + 31) then // |f| >= 2^31, integer part does not fit Int32
+  begin
+    //='Ovf'#0 (Arduino prints 'ovf'), use Float32ToStrE for such numbers
+    s[0]:='O';
+    s[1]:='v';
+    s[2]:='f';
     s[3]:=#0;
     Exit(3);
   end;
@@ -1655,7 +1798,7 @@ begin
     Val:=Val and $7FFFFFFF;
     Int:= Float32Int(Val);
 
-    TenFrac:= Float32Mul(Float32Sub(Val, Int), Float32IntPow(RawTen, decplaces+1)); // Fractional part, adding 1 to digits for rounding
+    TenFrac:= Float32Mul(Float32Sub(Val, Int), Float32IntPow(RawTen, Int32(decplaces)+1)); // Fractional part, adding 1 to digits for rounding
 
     IntVal := Float32ToInt(Int);
     FracVal := Float32ToInt(TenFrac);
@@ -1666,7 +1809,7 @@ begin
   IntDigits:=UInt32Digits(IntVal);
   i:=FracVal mod 10;
   if i>=5 then
-    Inc(FracVal, 10-i);
+    Inc(FracVal, Int32(10)-i);
   RndFracDigits:=UInt32Digits(FracVal);
   if ((RndFracDigits-FracDigits)>0) and ((RndFracDigits-decplaces-1)>0) then
   begin
@@ -1734,7 +1877,8 @@ begin
 
   // Convert Fractional to String
 
-  LeadingZeroCnt:=decplaces-FracDigits;
+  // computed in Int16: with Int8 FPC AVR -O2 (peephole) compiled 'LeadingZeroCnt>0' below as '>=0'
+  LeadingZeroCnt:=Int8(Int16(decplaces)-Int16(FracDigits));
   if LeadingZeroCnt>0 then
     for i:=0 to LeadingZeroCnt-1 do
     begin
@@ -1820,7 +1964,7 @@ begin
     Exit(3);
   end;
 
-  if IsNan(f) then
+  if Float32IsNan(f) then
   begin
     //='NaN'#0
     s[0]:='N';
@@ -1830,7 +1974,7 @@ begin
     Exit(3);
   end;
 
-  if IsInfinity(f) then
+  if Float32IsInfinity(f) then
   begin
     //='Inf'#0
     s[0]:='I';
@@ -1839,6 +1983,9 @@ begin
     s[3]:=#0;
     Exit(3);
   end;
+
+  if (f and $7FFFFFFF) = 0 then // -0 is printed as 0
+    f:=RawZero;
 
   if (f<>RawZero) and IsSubnormal(f) then
   begin
@@ -1868,7 +2015,7 @@ begin
   if (Float32Abs(Float32Int(Val)) > RawZero) then
   begin
     Val:= Float32Abs(Val);
-    while (Float32Comp(Val, RawTen)>0) do
+    while (Float32Comp(Val, RawTen)>=0) do
     begin
       Inc(IExp);
       Val:= Float32Div(Val, RawTen);
@@ -1921,7 +2068,17 @@ begin
   end
   else
   begin
-    Len:=Float32ToStr(P, maxlen-Pos, decplaces, Val);
+    // zero: 0.0...0E+000, the same format as for other numbers
+    Len:=Float32ToStr(P, maxlen-Pos, OutDigits-1, RawZero);
+    Inc(Pos, Len);
+    Inc(P, Len);
+    P^:='E';
+    Inc(P);
+    Inc(Pos);
+    P^:='+';
+    Inc(P);
+    Inc(Pos);
+    Len:=UInt16ToStr(P, maxlen-Pos, 3, 0);
     Inc(Pos, Len);
     Inc(P, Len);
   end;
@@ -1931,10 +2088,13 @@ begin
   Result:=Pos;
 end;
 
+{$push}{$warn 5024 off}
 function Float32Test(const f1, f2: TRawFloat32): TRawFloat32;
 begin
-  //write cde to test on Arduino
+  //write code to test on Arduino
+  Result:=RawNaN;
 end;
+{$pop}
 
 function scalbnf(x: TRawFloat32; n: Int32): TRawFloat32;
 const
@@ -2003,6 +2163,7 @@ const
   IVLN2_U32: UInt32 = $3fb8aa3b; // 1.4426950216e+00
   IVLN2_H_U32: UInt32 = $3fb8aa00; // 1.4426879883e+00
   IVLN2_L_U32: UInt32 = $36eca570; // 7.0526075433e-06
+  C_00400000: UInt32 = $00400000;
 var
   x, y: TRawFloat32;
   z, ax, z_h, z_l, p_h, p_l, y1, t1, t2, r, s, sn, t, u, v, w: TRawFloat32;
@@ -2203,7 +2364,7 @@ begin
     // t_h=ax+bp[k] High
     _iS:= Int32(((UInt32(ix) shr 1) and $fffff000) or $20000000);
     //t_h = sfloat.FromRaw((uint)iS + 0x00400000 + (((uint)k) << 21));
-    t_h:= UInt32(_iS) + $00400000 + (UInt32(k) shl 21);
+    t_h:= UInt32(_iS) + (C_00400000 + (UInt32(k) shl 21)); // typed const: works around FPC AVR peephole carry bug
     //t_l = ax - (t_h - sfloat.FromRaw(k == 0 ? BP_0_U32 : BP_1_U32));
     if k = 0 then
       t_l:= Float32Sub(ax, Float32Sub(t_h, BP_0_U32))
@@ -2381,10 +2542,10 @@ begin
     begin
       // if |x| > 1.5 ln2                                   3F000000                  BF000000
       //k = (int)(sfloat.FromRaw(INV_LN2_U32) * x + (signb ? (sfloat)0.5f : (sfloat)(-0.5f)));
-      if signb then
-        k:=Float32ToInt(Float32Add(Float32Mul(INV_LN2_U32, x), $3F000000))
-      else
-        k:=Float32ToInt(Float32Add(Float32Mul(INV_LN2_U32, x), $BF000000));
+      if signb then // x < 0: round toward -inf (musl: half[1] = -0.5)
+        k:=Float32ToInt(Float32Add(Float32Mul(INV_LN2_U32, x), $BF000000))
+      else // x > 0: half[0] = +0.5
+        k:=Float32ToInt(Float32Add(Float32Mul(INV_LN2_U32, x), $3F000000));
     end
     else
       k:= 1 - sign - sign;
@@ -2450,40 +2611,45 @@ begin
 	Result:=TFloat32(Float32Div(f1.RawData.Raw, f2.RawData.Raw));
 end;
 
+// IEEE comparisons: NaN is not equal/less/greater than anything (also NaN), +0 = -0
 class operator TFloat32. = (f1, f2: TFloat32): boolean;
 begin
-	if(f1.RawData.Raw = f2.RawData.Raw) then exit(True);
-		exit(False);
+  if Float32IsNaN(f1.RawData.Raw) or Float32IsNaN(f2.RawData.Raw) then
+    Exit(False);
+  Result := (f1.RawData.Raw = f2.RawData.Raw) or (Float32IsZero(f1.RawData.Raw) and Float32IsZero(f2.RawData.Raw));
 end;
 
 class operator TFloat32.>(f1, f2: TFloat32): boolean;
 begin
- if(Float32Comp(f1.RawData.Raw, f2.RawData.Raw) > 0) then Result := True
-	else Result := False;
+  if Float32IsNaN(f1.RawData.Raw) or Float32IsNaN(f2.RawData.Raw) then
+    Exit(False);
+  Result := Float32Comp(f1.RawData.Raw, f2.RawData.Raw) > 0;
 end;
 
 class operator TFloat32.<(f1, f2: TFloat32): boolean;
 begin
- if(Float32Comp(f1.RawData.Raw, f2.RawData.Raw) < 0) then Result := True
-	else Result := False;
+  if Float32IsNaN(f1.RawData.Raw) or Float32IsNaN(f2.RawData.Raw) then
+    Exit(False);
+  Result := Float32Comp(f1.RawData.Raw, f2.RawData.Raw) < 0;
 end;
 
 class operator TFloat32.>=(f1, f2: TFloat32): boolean;
 begin
- if(Float32Comp(f1.RawData.Raw, f2.RawData.Raw) >= 0) then Result := True
-	else Result := False;
+  if Float32IsNaN(f1.RawData.Raw) or Float32IsNaN(f2.RawData.Raw) then
+    Exit(False);
+  Result := Float32Comp(f1.RawData.Raw, f2.RawData.Raw) >= 0;
 end;
 
 class operator TFloat32.<=(f1, f2: TFloat32): boolean;
 begin
-	if(Float32Comp(f1.RawData.Raw, f2.RawData.Raw) <= 0) then Result := True
-	else Result := False;
+  if Float32IsNaN(f1.RawData.Raw) or Float32IsNaN(f2.RawData.Raw) then
+    Exit(False);
+  Result := Float32Comp(f1.RawData.Raw, f2.RawData.Raw) <= 0;
 end;
 
 class operator TFloat32.<>(f1, f2: TFloat32): boolean;
 begin
-	if(f1.RawData.Raw = f2.RawData.Raw) then exit(False);
-		exit(True);
+  Result := not (f1 = f2);
 end;
 
 class operator TFloat32.mod (f1, f2: TFloat32): TFloat32;
@@ -2667,7 +2833,8 @@ function TFloat32.ToString(DecPlaces: UInt8): TFloat32String;
 var
   StrRes: array[0..20] of char; //max 1 for minus sign+max 10 of integer part+1 decimal separator+max 8 digits+null terminator
 begin
-  FillChar(StrRes, Sizeof(StrRes), 0); //I do not know why here is hint "Local variable "StrRes" does not seem to be initialized"
+  StrRes[0]:=#0; // FillChar takes a var parameter, so without this FPC gives hint 5057 (not initialized)
+  FillChar(StrRes, Sizeof(StrRes), 0);
   Float32ToStr(StrRes, Sizeof(StrRes), DecPlaces, RawData.Raw);
   Result:=StrRes;
 end;
@@ -2676,10 +2843,10 @@ function TFloat32.ToStringE(DecPlaces: UInt8): TFloat32String;
 var
   StrRes: array[0..15] of char; //-0.[digits including E]-3 signs of exponent+null terminator -> max 16
 begin
-  FillChar(StrRes, Sizeof(StrRes), 0); //I do not know why here is hint "Local variable "StrRes" does not seem to be initialized"
+  StrRes[0]:=#0; // FillChar takes a var parameter, so without this FPC gives hint 5057 (not initialized)
+  FillChar(StrRes, Sizeof(StrRes), 0);
   Float32ToStrE(StrRes, Sizeof(StrRes), DecPlaces, RawData.Raw);
   Result:=StrRes;
 end;
 
 end.
-

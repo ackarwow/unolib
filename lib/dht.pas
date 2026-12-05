@@ -14,6 +14,13 @@ unit dht;
 
   v02
   - new methods: BitsPtr and HexBits in TDHT class
+  v03
+  - StrToFix16 replaced by hexadecimal constants
+  - fixed DHT12 decoding: integer part + tenths (45.6% was returned as 5.1%)
+  - on read error Humidity and Temperature are set to DHT_INVALID_FIX16 (-999.0)
+    instead of 0
+  - new error code DHT_ERROR_MODEL returned by Read for unsupported sensor model
+    (previously DHT_INVALID_VALUE truncated to Int8 gave +25)
 }
 
 interface
@@ -42,6 +49,7 @@ const
   DHT_ERROR_CONNECT: Int8 = -3;
   DHT_ERROR_ACK_L: Int8 = -4;
   DHT_ERROR_ACK_H: Int8 = -5;
+  DHT_ERROR_MODEL: Int8 = -6; // unsupported sensor model
 
   DHT_DHT11_WAKEUP = 18;
   DHT_DHT_WAKEUP = 1;
@@ -50,6 +58,7 @@ const
   DHT_DHT_LEADING_ZEROS = 6;
 
   DHT_INVALID_VALUE: Int16 = -999;
+  DHT_INVALID_FIX16: TFix16 = Int32($FC190000); // -999.0 in Q16.16
 
   // max timeout is 100 usec.
   // For a 16 Mhz proc 100 usec is 1600 clock cycles
@@ -228,6 +237,13 @@ begin
     rv:=ReadSensor(DHT_DHT11_WAKEUP, DHT_DHT11_LEADING_ZEROS);
     if (DisableIRQ) then avr_sei;
 
+    if (rv <> DHT_OK) then
+    begin
+      Humidity:=DHT_INVALID_FIX16;
+      Temperature:=DHT_INVALID_FIX16;
+      Exit(rv);
+    end;
+
     // these bits are always zero, masking them reduces errors.
     _bits[0]:=_bits[0] and $7F;
     _bits[2]:=_bits[2] and $7F;
@@ -254,9 +270,17 @@ begin
     rv:=ReadSensor(DHT_DHT11_WAKEUP, DHT_DHT11_LEADING_ZEROS);
     if (DisableIRQ) then avr_sei;
 
+    if (rv <> DHT_OK) then
+    begin
+      Humidity:=DHT_INVALID_FIX16;
+      Temperature:=DHT_INVALID_FIX16;
+      Exit(rv);
+    end;
+
     // CONVERT AND STORE
-    Humidity:=Fix16Mul(IntToFix16(_bits[0] +_bits[1]), StrToFix16('0.1'));
-    Temperature:= Fix16Mul(IntToFix16(_bits[2] + (_bits[3] and $7F)), StrToFix16('0.1'));
+    // byte 0/2 = integer part, byte 1/3 = tenths: value = (int*10 + tenths) / 10
+    Humidity:=Fix16Div(IntToFix16(Int32(_bits[0])*10 + _bits[1]), IntToFix16(10));
+    Temperature:=Fix16Div(IntToFix16(Int32(_bits[2])*10 + (_bits[3] and $7F)), IntToFix16(10));
     if (_bits[3] and $80)>0 then  // negative temperature
       Temperature:= -Temperature;
 
@@ -279,44 +303,28 @@ begin
     rv:= ReadSensor(DHT_DHT_WAKEUP, DHT_DHT_LEADING_ZEROS);
     if (DisableIRQ) then avr_sei;
 
+    if (rv <> DHT_OK) then
+    begin
+      Humidity:=DHT_INVALID_FIX16;
+      Temperature:=DHT_INVALID_FIX16;
+      Exit(rv);
+    end;
+
     // these bits are always zero, masking them reduces errors.
     _bits[0]:=_bits[0] and $03;
     _bits[2]:=_bits[2] and $83;
 
     // CONVERT AND STORE
-    humidity:= Fix16Div(IntToFix16(_bits[0] * 256 + _bits[1]), IntToFix16(10));
+    humidity:= Fix16Div(IntToFix16(Int32(_bits[0]) * 256 + _bits[1]), IntToFix16(10));
     t:= ((_bits[2] and $7F) * 256 + _bits[3]);
     if (t = 0) then
-      temperature:=StrToFix16('0.0')     // prevent -0.0;
+      temperature:=0 {0.0}     // prevent -0.0;
     else
     begin
       temperature:= Fix16Div(IntToFix16(t), IntToFix16(10));
       if ((_bits[2] and $80) = $80) then
         temperature:= -temperature;
     end;
-
-   { // HEXDUMP DEBUG
-    Serial.println();
-    // CHECKSUM
-    if (_bits[4] < 0x10) Serial.print(0);
-    Serial.print(_bits[4], HEX);
-    Serial.print("    ");
-    // TEMPERATURE
-    if (_bits[2] < 0x10) Serial.print(0);
-    Serial.print(_bits[2], HEX);
-    if (_bits[3] < 0x10) Serial.print(0);
-    Serial.print(_bits[3], HEX);
-    Serial.print("    ");
-    Serial.print(temperature, 1);
-    Serial.print("    ");
-    // HUMIDITY
-    if (_bits[0] < 0x10) Serial.print(0);
-    Serial.print(_bits[0], HEX);
-    if (_bits[1] < 0x10) Serial.print(0);
-    Serial.print(_bits[1], HEX);
-    Serial.print("    ");
-    Serial.print(humidity, 1);
-    }
 
     // TEST CHECKSUM
     sum:= _bits[0] + _bits[1] + _bits[2] + _bits[3];
@@ -333,7 +341,12 @@ begin
   DHT11: Result:=Read11;
   DHT12: Result:=Read12;
   DHT21: Result:=ReadOther;
-  else Result:=DHT_INVALID_VALUE;
+  else
+    begin
+      Humidity:=DHT_INVALID_FIX16;
+      Temperature:=DHT_INVALID_FIX16;
+      Result:=DHT_ERROR_MODEL;
+    end;
   end;
 end;
 

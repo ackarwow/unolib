@@ -297,7 +297,7 @@ procedure TLiquidCrystal.SetCursor(col, row: UInt8);
 var
   max_lines: UInt8;//size_t
 begin
-  max_lines:=system.high(_row_offsets)-system.low(_row_offsets);
+  max_lines:=system.high(_row_offsets)-system.low(_row_offsets)+1;
 //  max_lines:= SizeOf(_row_offsets) div SizeOf({*_row_offsets}UInt8);
   if ( row >= max_lines ) then
     row:= max_lines - 1;    // we count rows starting w/0

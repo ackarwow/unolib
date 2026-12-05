@@ -26,7 +26,7 @@ program TestHCSR04;
 {$mode objfpc}
 
 uses
-  timer, defs, digital, hardwareserial, strings, pulse, float32;
+  timer, defs, digital, hardwareserial, pulse, float32, stringutils;
 
 Const
   TrigPin=11; // Trigger
@@ -39,7 +39,6 @@ var
    Res: UInt32;
    B: Uint8;
    Buff: array[0..30] of char;
-   BuffPtr: PChar;
    duration, cm: TRawFloat32;
 begin
   //Define inputs and outputs
@@ -64,10 +63,8 @@ begin
     // of the ping to the reception of its echo off of an object.
     Res:=pulseIn(echoPin, HIGH);
 
-    FillChar(Buff, SizeOf(Buff), #0);
-    BuffPtr:=UInt32ToStr(Res, Buff,10);
     Serial.Write(' Res: ');
-    Serial.Writeln(BuffPtr);
+    Serial.Writeln(UInt32ToString(Res));
 
     duration := IntToFloat32(Res);
 
@@ -75,8 +72,7 @@ begin
     // cm = (duration/2) / 29.1
     cm:=Float32Div(Float32Div(duration, RAWTwo), Raw_29_1);
 
-    FillChar(Buff, SizeOf(Buff), #0);
-    b:=Float32ToStr(Buff,30,2,cm);
+    b:=Float32ToStr(Buff,SizeOf(Buff),2,cm); // writes terminating #0 itself
     if b>0 then
     begin
       Serial.Write(' Cm: ');

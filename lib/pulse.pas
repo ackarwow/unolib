@@ -24,7 +24,7 @@ uses
 //return value in Milliseconds
 function pulseInMilli(pout, State: UINT8; TimeOut: UInt32): UInt32;
 var
-  Count, Cs: UInt32;
+  Cs: UInt32;
 begin
   Cs := Millis;
   while (DigitalRead(pout) <> State) do if (Millis - Cs) > Timeout then exit(0);

@@ -31,6 +31,13 @@ unit hardwareserial;
   - added THardwareSerial.ReadByte by @Dzandaa
   v09
   - fixed buffer size (64 bytes)
+  v10
+  - Start: double speed mode (U2X0) and rounded baud rate divider as in Arduino
+    (115200 bps at 16 MHz: error 2.1% instead of 8.5%)
+  - Flush: fixed test of UDRIE0 bit (UCSR0B instead of UCSR0A); with interrupts
+    disabled Flush could send up to 64 bytes of stale buffer contents
+  - WriteChar: atomic blocks (as ATOMIC_BLOCK in Arduino) when writing UDR0/TXC0
+    and when setting TXBufferHead/UDRIE0
 }
 
 interface
@@ -76,17 +83,30 @@ var
 
 implementation
 
+uses
+  intrinsics;
+
 procedure THardwareSerial.Start(const aBaud: UInt32);
 var
-  divider: UInt16;
+  divider: UInt32;
 begin
-  divider := F_CPU div (16 * aBaud) - 1;
+  // As in Arduino: double speed mode (U2X0) with rounded divider gives
+  // smaller baud rate error (115200 bps at 16 MHz: 2.1% instead of 8.5%)
+  divider := (F_CPU div 4 div aBaud - 1) div 2;
+  UCSR0A := 1 shl U2X0;
 
-  UBRR0 := divider; //Baud
+  // Exception for 57600 bps at 16 MHz kept for compatibility with Arduino
+  // (bootloaders and USB-serial firmware); UBRR0 cannot be greater than 4095,
+  // so for low baud rates normal speed mode is used
+  if ((F_CPU = 16000000) and (aBaud = 57600)) or (divider > 4095) then
+  begin
+    UCSR0A := 0;
+    divider := (F_CPU div 8 div aBaud - 1) div 2;
+  end;
+
+  UBRR0 := UInt16(divider); //Baud (FPC writes UBRR0H first, then UBRR0L)
 
   //control registers:
-
-  UCSR0A := (0 shl U2X0); //0 - Normal speed, for synchronic transmission
 
   UCSR0B := (1 shl TXEN0) or (1 shl RXEN0) or (1 shl RXCIE0) and not (1 shl UDRIE0);
   //TXEN0 - if set then transfer
@@ -178,6 +198,7 @@ end;
 procedure THardwareSerial.WriteChar(const aChar: char);
 var
   i: byte;
+  oldSREG: byte;
 begin
   Written := true;
   // If the buffer and the data register is empty, just write the byte
@@ -195,10 +216,10 @@ begin
     // is transmitted (setting TXC) before clearing TXC. Then TXC will
     // be cleared when no bytes are left, causing flush() to hang
     //ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
-    //  *_udr = c;
-    //  *_ucsra = ((*_ucsra) & ((1 << U2X0) | (1 << MPCM0))) | (1 << TXC0);
+    oldSREG := avr_save; // saves SREG and disables interrupts
     UDR0 := byte(aChar);
     UCSR0A := (UCSR0A and ((1 shl U2X0) or (1 shl MPCM0))) or (1 shl TXC0);
+    avr_restore(oldSREG); // restores interrupt flag (enables only if was enabled)
     Exit;
   end;
 
@@ -228,12 +249,11 @@ begin
   // make atomic to prevent execution of ISR between setting the
   // head pointer and setting the interrupt flag resulting in buffer
   // retransmission
-  //ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-  //  _tx_buffer_head = i;
-  //  sbi(*_ucsrb, UDRIE0);
-  //}
+  //ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+  oldSREG := avr_save; // saves SREG and disables interrupts
   TXBufferHead := i;
   UCSR0B := UCSR0B or (1 shl UDRIE0); //enable send interrupt
+  avr_restore(oldSREG); // restores interrupt flag (enables only if was enabled)
 end;
 
 procedure THardwareSerial.Flush;
@@ -245,7 +265,7 @@ begin
 
   while (BitIsSet(@UCSR0B, UDRIE0) or BitIsClear(@UCSR0A, TXC0)) do
   begin
-    if (BitIsClear(@SREG, SREG_I) and BitIsSet(@UCSR0A, UDRIE0)) then
+    if (BitIsClear(@SREG, SREG_I) and BitIsSet(@UCSR0B, UDRIE0)) then
  // Interrupts are globally disabled, but the DR empty
  // interrupt should be enabled, so poll the DR empty flag to
  // prevent deadlock
@@ -258,7 +278,7 @@ end;
 
 function THardwareSerial.Available: byte;
 begin
-  Result := UInt16(SERIAL_RX_BUFFER_SIZE + RXBufferHead - RXBufferTail) mod SERIAL_RX_BUFFER_SIZE;
+  Result := (UInt16(SERIAL_RX_BUFFER_SIZE) + RXBufferHead - RXBufferTail) mod SERIAL_RX_BUFFER_SIZE;
 end;
 
 function THardwareSerial.AvailableForWrite: byte;

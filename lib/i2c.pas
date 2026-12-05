@@ -12,6 +12,14 @@ unit i2c;
 
 {$mode objfpc}
 
+{
+  Changes by ackarwow:
+  - ReadBytes: NACK after the last byte (required by I2C specification)
+  - STOP after failed start/address write in all high level functions
+  - ReadBytesFromReg: size = 0 no longer writes 1 byte to data
+  - clearStalledBus: fixed clock stretching wait loop (could hang)
+}
+
 interface
 uses
 	timer;
@@ -204,7 +212,7 @@ begin
     I2CDDR := I2CDDR and not (SCLpin_bm);
     // Check for clock stretching by slave
     clockStretchTimeout := 255;
-    while ((I2CPins and SCLpin_bm) = 0) or (clockStretchTimeout > 0) do
+    while ((I2CPins and SCLpin_bm) = 0) and (clockStretchTimeout > 0) do
     begin
       dec(clockStretchTimeout);
       delaymicroseconds(10);
@@ -228,17 +236,29 @@ var
   b: byte;
   readOK: boolean;
 begin
+  if size = 0 then
+    exit(true); // nothing to read (and the code below always reads at least 1 byte)
+
   // start
   if not start(i2caddress, I2C_WriteMode) then
+  begin
+    stop; // release the bus (e.g. no device at this address)
     exit(false);
+  end;
 
   // send address
   if not writeByte(regAddress) then
+  begin
+    stop;
     exit(false);
+  end;
 
   // {-Repeated-} start
   if not start(i2caddress, I2C_ReadMode) then
+  begin
+    stop;
     exit(false);
+  end;
 
   readOK := true;
   while (size > 1) and readOK do
@@ -263,14 +283,22 @@ var
   pb: PByte;
   statusOK: boolean;
 begin
+  if size = 0 then
+    exit(true); // nothing to read
+
   if not start(i2caddress, I2C_ReadMode) then
+  begin
+    stop; // release the bus (e.g. no device at this address)
     exit(false);
+  end;
 
   statusOK := true;
   pb := data;
   while (size > 0) and statusOK do
   begin
-    statusOK := readByte(pb^, true);
+    // ACK for all bytes except the last one: NACK tells the slave
+    // to stop sending (required by I2C specification)
+    statusOK := readByte(pb^, size > 1);
     inc(pb);
     dec(size);
   end;
@@ -295,7 +323,10 @@ var
   writeOK: boolean;
 begin
   if not start(i2caddress, I2C_WriteMode) then
+  begin
+    stop; // release the bus (e.g. no device at this address)
     exit(false);
+  end;
 
   writeOK := writebyte(regAddress);
   pb := data;
@@ -316,7 +347,10 @@ var
   writeOK: boolean;
 begin
   if not start(address, I2C_WriteMode) then
+  begin
+    stop; // release the bus (e.g. no device at this address)
     exit(false);
+  end;
 
   writeOK := true;
   pb := data;
@@ -347,7 +381,10 @@ var
   writeOK: boolean;
 begin
   if not start(i2caddress, I2C_WriteMode) then
+  begin
+    stop; // release the bus (e.g. no device at this address)
     exit(false);
+  end;
 
   writeOK := writebyte(regAddress);
   while (size > 0) and writeOK do

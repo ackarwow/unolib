@@ -95,7 +95,7 @@ end;
 
 function DigitalPinToPCICR(const aPin: UInt8): PUInt8;
 begin
-  if (aPin >=0) and (aPin<=21) then
+  if (aPin<=21) then
     Result:=@PCICR
   else
     Result:=nil;
@@ -174,13 +174,24 @@ end;
 //wiring_digital.c
 procedure TurnOffPWM(const aTimer: UInt8);
 begin
-  case aTimer of
+  {case aTimer of
     TIMER1A: Cbi(@TCCR1A, COM1A1);
     TIMER1B: Cbi(@TCCR1A, COM1B1);
     TIMER0A: Cbi(@TCCR0A, COM0A1);
     TIMER0B: Cbi(@TCCR0A, COM0B1);
     TIMER2A: Cbi(@TCCR2A, COM2A1);
     TIMER2B: Cbi(@TCCR2A, COM2B1);
+  end;}
+
+  // direct register access instead of Cbi: Cbi with bit 7 (COMxA1) gives
+  // "range check error" warning when inlined ('not' of 128 is evaluated as 64-bit)
+  case aTimer of
+    TIMER1A: TCCR1A:= TCCR1A and ($FF xor (1 shl COM1A1));
+    TIMER1B: TCCR1A:= TCCR1A and ($FF xor (1 shl COM1B1));
+    TIMER0A: TCCR0A:= TCCR0A and ($FF xor (1 shl COM0A1));
+    TIMER0B: TCCR0A:= TCCR0A and ($FF xor (1 shl COM0B1));
+    TIMER2A: TCCR2A:= TCCR2A and ($FF xor (1 shl COM2A1));
+    TIMER2B: TCCR2A:= TCCR2A and ($FF xor (1 shl COM2B1));
   end;
 end;
 

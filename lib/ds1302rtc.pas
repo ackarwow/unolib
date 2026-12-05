@@ -7,6 +7,14 @@ unit ds1302rtc;
 {$mode objfpc}
 
 //based on DS1302 library by Henning Karlsen available on http://www.rinkydinkelectronics.com
+//ported to Pascal by @ackarwow
+{
+  Changes:
+  v2
+  - GetTime: fixed decoding of hours in 12-hour mode (10 hours bit was ignored,
+    10-12 AM/PM were wrong; 12 AM is now 0 and 12 PM is 12); hours are always
+    returned in 24-hour format
+}
 
 interface
 
@@ -96,15 +104,19 @@ begin
 end;
 
 function _decodeH(value: UInt8): UInt8;
-var
-  decoded: UInt8;
 begin
-  decoded:=value;
-  if (decoded and 128)>0 then
-    decoded:= (decoded and 15) + (12 * ((decoded and 32) shr 5))
+  if (value and 128)>0 then
+  begin
+    // 12-hour mode: bit 5 = PM, bit 4 = 10 hours, bits 0..3 = hours (1..12)
+    Result:= (value and 15) + 10 * ((value and 16) shr 4);
+    if Result = 12 then
+      Result:= 0;                 // 12 AM = 0:xx, 12 PM = 12:xx
+    if (value and 32)>0 then
+      Inc(Result, 12);            // PM
+  end
   else
-    decoded:= (decoded and 15) + (10 * ((decoded and 48) shr 4));
-  Result:=decoded;
+    // 24-hour mode: bits 4..5 = 10 hours, bits 0..3 = hours
+    Result:= (value and 15) + 10 * ((value and 48) shr 4);
 end;
 
 function _decodeY(value: UInt8): UInt8;
@@ -243,7 +255,7 @@ var
   _reg: UInt8;
 begin
   _reg:= _readRegister(REG_SEC);
-  _reg:=_reg and not (1 shl 7);
+  _reg:=_reg and $7F; // clear CH (clock halt) bit 7
   _reg:=_reg or (enable shl 7);
   _writeRegister(REG_SEC, _reg);
 end;
@@ -291,7 +303,7 @@ end;
 
 procedure TDS1302rtc.Poke(addr, value: Uint8);
 begin
-  if ((addr>=0) and (addr<=30)) then
+  if (addr<=30) then
   begin
     addr:= (addr * 2) + 192;
 
@@ -309,7 +321,7 @@ function TDS1302rtc.Peek(addr: Uint8): UInt8;
 var
   readValue: UInt8;
 begin
-  if ((addr >=0) and (addr<=30)) then
+  if (addr<=30) then
   begin
     addr:= (addr * 2) + 193;
 

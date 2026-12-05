@@ -17,6 +17,17 @@ unit tone;
   ported to Pascal 2025 by @ackarwow
 
   ToneNoInt routine written 2024 by @Myel
+
+  Changes by @ackarwow:
+
+  v2
+  - ToneNoInt: half period as UInt32 and delays longer than 16 ms split into
+    Delay + DelayMicroseconds (frequencies below 31 Hz were wrong, e.g. 4 Hz gave 8.3 Hz)
+  - ToneNoInt: loop condition Micros() - Start < WaveTime (correct when Micros wraps around),
+    Freq = 0 generates no wave instead of division by zero
+  - _tone: toggle count calculated in unsigned 32-bit arithmetic as in Arduino
+    (previously 64-bit, slower and bigger code); frequency 0 means no sound (rest); previously it was changed to 1 Hz,
+    which is out of timer 2 range and gave about 59 Hz
 }
 
 interface
@@ -49,6 +60,18 @@ asm
   lpm r24, Z
 end;
 
+// DelayMicroseconds gives correct delays only up to 16383 us,
+// longer delays are split into milliseconds and microseconds
+procedure LongDelayMicroseconds(us: UInt32);
+begin
+  if us > 16000 then
+  begin
+    Delay(us div 1000);
+    us:=us mod 1000;
+  end;
+  DelayMicroseconds(us);
+end;
+
 procedure ToneNoInt(Pin: UInt8; Freq: UInt16; WaveTime: UInt32);
 // Generates a square wave of specified frequency on a pin during a certain time
 // It is not "interrupt" based.
@@ -58,17 +81,20 @@ procedure ToneNoInt(Pin: UInt8; Freq: UInt16; WaveTime: UInt32);
 // Freq: wave frequency
 // WaveTime: wave time
 var
- EndWave: UInt32;
- WaveHalfPeriod: UInt16; // Half period of wave in microseconds
+ Start: UInt32;
+ WaveHalfPeriod: UInt32; // Half period of wave in microseconds (up to 500000 for 1 Hz)
 begin
- EndWave := Micros() + WaveTime;
+ if Freq = 0 then
+   Exit; // no wave (and no division by zero)
  WaveHalfPeriod := 500000 Div Freq;
- while (Micros() < EndWave) do
+ Start := Micros();
+ // difference of UInt32 values is correct also when Micros() wraps around (every ~71.6 min)
+ while (Micros() - Start < WaveTime) do
  begin
   DigitalWrite(Pin, HIGH);
-  DelayMicroseconds(WaveHalfPeriod);
+  LongDelayMicroseconds(WaveHalfPeriod);
   DigitalWrite(Pin, LOW);
-  DelayMicroseconds(WaveHalfPeriod);
+  LongDelayMicroseconds(WaveHalfPeriod);
  end;
 end;
 
@@ -117,7 +143,11 @@ begin
 
   if (_timer = 2) then
   begin
-    if frequency = 0 then frequency:= 1; //by @ackarwow, otherwise division by zero and crash
+    if frequency = 0 then  // rest: no sound
+    begin
+      noTone(_pin);
+      Exit;
+    end;
 
     // Set the pinMode as OUTPUT
     pinMode(_pin, OUTPUT);
@@ -165,7 +195,7 @@ begin
 
     // Calculate the toggle count
     if (duration > 0) then
-      toggle_count:= 2 * frequency * duration div 1000
+      toggle_count:= Int32(UInt32(frequency) * duration * UInt32(2) div UInt32(1000)) // unsigned 32-bit, as in Arduino (previously Int64)
     else
       toggle_count:= -1;
 

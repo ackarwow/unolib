@@ -170,13 +170,13 @@ const
 function ByteToHex(val: UInt8): shortstring;
 //procedure ByteToStr(val: UInt8; var s: string; Digits: UInt8=3);
 
+function _BV(const aBit: UInt8): UInt8; inline;
 function BitIsSet(const aSfrp: PUInt8; const aBit: UInt8): boolean; inline;
 function BitIsClear(const aSfrp: PUInt8; const aBit: UInt8): boolean; inline;
 procedure BitClear(var value: UInt8; const bit: UInt8); inline;
 function BitRead(const value, bit: UInt8): UInt8; inline;
 procedure BitSet(var value: UInt8; const bit: UInt8); inline;
 procedure BitWrite(var value: UInt8; const bit, bitvalue: UInt8); inline;
-function _BV(const aBit: UInt8): UInt8; inline;
 
 procedure Cbi(const aSfrp: PUInt8; const aBit: UInt8); inline;
 procedure Sbi(const aSfrp: PUInt8; const aBit: UInt8); inline;
@@ -248,6 +248,11 @@ begin
     s:=s+Chr(i-$30);
 end;}
 
+//sfr_defs.h
+function _BV(const aBit: UInt8): UInt8; inline;
+begin
+  Result:=UInt8(1 shl aBit);
+end;
 
 function BitIsSet(const aSfrp: PUInt8; const aBit: UInt8): boolean; inline;
 begin
@@ -283,12 +288,6 @@ begin
     BitSet(value, bit)
   else
     bitClear(value, bit);
-end;
-
-//sfr_defs.h
-function _BV(const aBit: UInt8): UInt8; inline;
-begin
-  Result:=UInt8(1 shl aBit);
 end;
 
 //wiring_private.h

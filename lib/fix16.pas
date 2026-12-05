@@ -12,6 +12,9 @@ interface
 
   v08 (05.12.2024)
   - added Fix16Sqrt
+  v09 (05.12.2026)
+  - Fix16ToInt: no overflow for values above 32767.5 and below -32767.5
+    (e.g. $7FFFFFFF gave -32767 instead of 32768; libfixmath has the same error)
 }
 
 {Fix16.h}
@@ -21,14 +24,14 @@ type
 
 const
   FOUR_DIV_PI: TFix16 = $145F3;                //Fix16 value of 4/PI
-  _FOUR_DIV_PI2: TFix16 = $FFFF9840;           //Fix16 value of -4/PI²
+  _FOUR_DIV_PI2: TFix16 = Int32($FFFF9840);    //Fix16 value of -4/PI^2
   X4_CORRECTION_COMPONENT: TFix16 = $399A;     //Fix16 value of 0.225
   PI_DIV_4: TFix16 = $0000C90F;                //Fix16 value of PI/4
   THREE_PI_DIV_4: TFix16 = $00025B2F;          //Fix16 value of 3PI/4
 
-  fix16_maximum: TFix16  = $FFFFFFF;           //the maximum value of fix16_t
-  fix16_minimum: TFix16  = $80000000;          //the minimum value of fix16_t
-  fix16_overflow: TFix16 = $80000000;          //the value used to indicate overflows when FIXMATH_NO_OVERFLOW is not specified
+  fix16_maximum: TFix16  = $7FFFFFFF;          //the maximum value of fix16_t
+  fix16_minimum: TFix16  = Int32($80000000);   //the minimum value of fix16_t
+  fix16_overflow: TFix16 = Int32($80000000);   //the value used to indicate overflows when FIXMATH_NO_OVERFLOW is not specified
 
   fix16_pi: TFix16 = 205887;                   //fix16_t value of pi
   fix16_e: TFix16 = 178145;                    //fix16_t value of e
@@ -54,7 +57,7 @@ const
   function Fix16Sqrt(const v: TFix16):TFix16;
 
   procedure Fix16ToStr(const Value: TFix16; const decimals: byte; var OutStr: shortstring);
-  function StrToFix16(const buf: shortstring): TFix16;
+  function StrToFix16(const buf: shortstring): TFix16; deprecated 'use hex constants, will be removed';
 
 implementation
 
@@ -64,14 +67,25 @@ begin
 end;
 
 function Fix16ToInt(const a: TFix16): Int32;
+{$IFNDEF FIXMATH_NO_ROUNDING}
+var
+  m: UInt32;
+{$ENDIF}
 begin
   {$IFDEF FIXMATH_NO_ROUNDING}
     Result:=(a shr 16);
   {$ELSE}
+    // rounding half away from zero, calculated on the absolute value in UInt32:
+    // a + 0.5 (or a - 0.5) overflowed Int32 for a > 32767.5 (or a < -32767.5)
     if (a >= 0) then
-      Result:=(a + (fix16_one shr 1)) div fix16_one
+      m:=UInt32(a)
     else
-      Result:=(a - (fix16_one shr 1)) div fix16_one;
+      m:=UInt32(-(a + 1)) + 1; // |a|, also for -32768.0
+    m:=(m + (fix16_one shr 1)) shr 16;
+    if (a >= 0) then
+      Result:=Int32(m)
+    else
+      Result:=-Int32(m);
   {$ENDIF}
 end;
 
@@ -148,7 +162,7 @@ begin
 
   // Overflow can only happen if sign of a != sign of b, and then
   // it causes sign of diff != sign of a.
-  if (not(((_a xor _b) and $80000000)>0)) and (((_a xor diff) and $80000000)>0) then
+  if (((_a xor _b) and $80000000)>0) and (((_a xor diff) and $80000000)>0) then
     Result:=fix16_overflow
   else
     Result:=diff;
@@ -156,6 +170,7 @@ begin
 end;
 
 //Multiplies the two given fix16_t's and returns the result.
+{$push}{$warn 4081 off} // UInt16*UInt16 products are at most 255*255 = 65025, no overflow
 function Fix16Mul(const inArg0, inArg1: TFix16): TFix16;
 var
   _a, _b, low, mid: UInt32;
@@ -264,6 +279,7 @@ begin
   if ((inArg0 >= 0) <> (inArg1 >= 0)) then
     Result:=-Result;
 end;
+{$pop}
 
 //Divides the first given fix16_t by the second and returns the result.
 function Fix16Div(const inArg0, inArg1: TFix16): TFix16;
@@ -352,16 +368,12 @@ end;
 
 function Fix16Mod(x, y: TFix16): TFix16;
 begin
-  // The reason we do this, rather than use a modulo operator
-  // is that if you don't have a hardware divider, this will result
-  // in faster operations when the angles are close to the bounds.
-
-  while (x >=  y) do
-    Dec(x, y);
-  while(x <= -y) do
-    Inc(x, y);
-
-  Result:=x;
+  // Remainder with the sign of x (like C %). The original subtraction loop
+  // (FIXMATH_OPTIMIZE_8BIT) hung for y <= 0 and needed up to 2^31 iterations
+  // for small y; Int32 mod has a fixed cost (32-step software division on AVR).
+  if (y = 0) then
+    Exit(fix16_overflow);
+  Result:=x mod y;
 end;
 
 //after: https://github.com/chmike/fpsqrt/blob/master/fpsqrt.c
@@ -374,6 +386,9 @@ function Fix16Sqrt(const v: TFix16):TFix16;
 var
   t, q, b, r: UInt32;
 begin
+  if (v < 0) then // square root of a negative number is undefined
+    Exit(fix16_overflow);
+
   r:=Int32(v);
   q:= 0;
   b:= $40000000;
@@ -492,31 +507,44 @@ begin
   end;
 end;
 
+// deprecated, to remove
 function StrToFix16(const buf: shortstring): TFix16;
 var
-  i, len: UInt8;
+  i: UInt16;
+  len: UInt8;
   negative: boolean;
   intpart, fracpart, scale: UInt32;
   cnt: integer;
   value: TFix16;
+
+  // returns character at position idx or #0 beyond the string length
+  // (buf[idx] beyond Length(buf) contains leftovers of previous, longer contents)
+  function Ch(const idx: UInt16): char;
+  begin
+    if idx <= len then
+      Result:=buf[idx]
+    else
+      Result:=#0;
+  end;
+
 begin
   i:=1;
   len:=Length(buf);
 
-  while ((buf[i]=' ') and (i<len)) do  //removing spaces
+  while (Ch(i)=' ') do  //removing spaces
     Inc(i);
 
-  negative:=buf[i]='-';
-  if (buf[i]='+') or (buf[i]='-') then
+  negative:=Ch(i)='-';
+  if (Ch(i)='+') or (Ch(i)='-') then
     Inc(i);
 
   //Decode the integer part
   intpart:=0;
   cnt:= 0;
-  while (buf[i] in ['0'..'9']) do
+  while (Ch(i) in ['0'..'9']) do
   begin
     intpart:=intpart*10;
-    Inc(intpart, Ord(buf[i])-Ord('0'));
+    Inc(intpart, Ord(Ch(i))-Ord('0'));
     Inc(i);
     Inc(cnt);
   end;
@@ -530,25 +558,25 @@ begin
   value:=intpart shl 16;
 
   //Decode the decimal part
-  if (buf[i] = '.') or (buf[i] = ',') then
+  if (Ch(i) = '.') or (Ch(i) = ',') then
   begin
     Inc(i);
 
     fracpart:= 0;
     scale:= 1;
-    while (buf[i] in ['0'..'9']) and (scale < 100000) do
+    while (Ch(i) in ['0'..'9']) and (scale < 100000) do
     begin
       scale:=scale*10;
       fracpart:=fracpart*10;
-      Inc(fracpart, Ord(buf[i])-Ord('0'));
-      Inc(i); //#1 for not in condition - additional incrementation
+      Inc(fracpart, Ord(Ch(i))-Ord('0'));
+      Inc(i);
     end;
 
     value:=value+Fix16Div(fracpart, scale);
   end;
 
   // Verify that there is no garbage left over
-  if (i-1)<>len then //(i-1) because of #1
+  if i<=len then
   begin
     Result:=fix16_overflow;
     Exit;
@@ -559,5 +587,6 @@ begin
   else
     Result:=value;
 end;
+
 
 end.

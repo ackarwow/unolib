@@ -12,7 +12,7 @@ Library modules included:
 
  - analog.pas - support for analog pins
  - defs.pas - definitions of constants, bit manipulations, port support
- - dht.pas - support for DHT11/22 sensors
+ - dht.pas - support for DHT11/12/21/22 sensors
  - digital.pas - support for digital pins
  - ds1302rtc.pas - support for DS1302 real time clock
  - fix16.pas - support for fixed point numbers
@@ -20,6 +20,7 @@ Library modules included:
  - hardwareserial.pas - support for serial communication
  - i2c.pas - support for I2C communication bus (by @Dzandaa, many thanks to @ccrause)
  - liquidcrystal.pas - support for LCD
+ - onewire.pas - support for 1-Wire communication bus
  - pulse.pas - routines for reading a pulse on a pin (additional function written by @Dzandaa returns length of the pulse in milliseconds)
  - spi.pas - support for SPI
  - stringutils.pas - string conversion routines (by @Dzandaa)
@@ -40,6 +41,7 @@ Documentation is placed in "docs" directory:
  - float32.pdf - documentation for float32.pas unit
  - hardwareserial.pdf - documentation for hardwareserial.pas unit
  - liquidcrystal.pdf - documentation for liquidcrystal.pas unit
+ - onewire.pdf - documentation for onewire.pas unit
  - pulse.pdf - documentation for pulse.pas unit
  - spi.pdf - documentation for spi.pas unit
  - stringutils.pdf - documentation for stringutils.pas unit
@@ -58,6 +60,7 @@ The "examples" directory contains simple sample programs using UnoLib modules:
  - TestBlink.pas - turns on and off the built-in LED
  - TestBlinkWithoutDelay.pas - turns on and off the built-in LED using Millis
  - TestDHT11.pas - displays temperature and humidity from a DHT11 sensor on an LCD display
+ - TestDS18B20.pas - reads the temperature from a DS18B20 sensor using 1-Wire bus and sends it to the serial port
  - TestDigital.pas - turns on and off the built-in LED based on the button state
  - TestHC-SR04.pas - example of using HC-SR04 ultrasonic sensor
  - TestILI9163.pas - example of using SPI with an ILI9163 TFT display
@@ -84,10 +87,11 @@ Some extra code is placed in "extras" directory:
  - usb.pas - USB support for Arduino Leonardo
  - wdt.pas - watchdog timer routines
 
-Lazarus test projects are placed in "tests" directory:
+Test programs are placed in "tests" directory:
 
 - conversion - routines for numeric and string conversion and data preparation for CORDIC algorithm (by @Dzandaa with collaboration of @ackarwow)
-- float32 - test programs for testing TFloat32 type both on Lazarus and on Arduino side (based on serial port communication program by @Dzandaa)
+- fix16 - self-checking test of fix16 unit for AVRSIM emulator and Arduino Uno (test1, created with AI assistance)
+- float32 - test programs for testing TFloat32 type both on Lazarus and on Arduino side (based on serial port communication program by @Dzandaa); self-checking tests of float32 unit for AVRSIM emulator and Arduino Uno (test5, created with AI assistance)
 - serial - serial port communication test (by @Dzandaa)
 
 Before compiling a given program, make sure that the library modules listed in the uses section

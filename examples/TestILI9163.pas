@@ -49,14 +49,14 @@ function pgm_read_byte(const address: pointer): byte;  assembler;  nostackframe;
 asm
   movw ZL, r24
   lpm r24, Z
-end['r24', 'r25', 'r30', 'r31'];
+end; // register list is ignored for pure assembler routines (r24, r25, r30, r31 are volatile anyway)
 
 function pgm_read_word(const address: pointer): UInt16; assembler; nostackframe;
 asm
   movw ZL, r24
   lpm r24, Z+
   lpm r25, Z
-end['r24', 'r25', 'r30', 'r31'];
+end; // register list is ignored for pure assembler routines (r24, r25, r30, r31 are volatile anyway)
 
 procedure TFT_WriteCommand(Cmd: Byte);
 begin
