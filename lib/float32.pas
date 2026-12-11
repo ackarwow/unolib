@@ -17,14 +17,17 @@ unit float32;
     Float32Int, Float32Log2, Float32IntPow
   - and all routines for TFloat32 type
 
-  04.12.2026: workarounds for FPC AVR peephole optimizer bugs (-O1 and higher,
-              confirmed in FPC 3.3.1 9cc48239 used by AVRPascal 3.9):
+  04.12.2026: workarounds for FPC AVR peephole optimizer bugs
+              (confirmed in FPC 3.3.1 9cc48239 used by AVRPascal 3.9):
               - InternalFloat32ToStr: LeadingZeroCnt computed in Int16
-                ('LeadingZeroCnt>0' was compiled as '>=0'); affects Float32ToStr,
-                Float32ToStrE, TFloat32.ToString, TFloat32.ToStringE
+                ('LeadingZeroCnt>0' was compiled as '>=0' at -O2 and higher,
+                FPC issue #42197); affects Float32ToStr, Float32ToStrE,
+                TFloat32.ToString, TFloat32.ToStringE
               - Float32Log2: single constant $004AFB0D instead of + $3f800000 - $3f3504f3
-                ('add' dropped before 'adc', wrong carry); affects Float32Ln, Float32Log10
-              - Float32Pow: typed constant C_00400000 in t_h calculation (same bug)
+                ('add' dropped before 'adc' at -O1 and higher, wrong carry,
+                FPC issue #42204); affects Float32Ln, Float32Log10
+              - Float32Pow: typed constant C_00400000 in t_h calculation
+                (same bug, FPC issue #42204)
   05.12.2026: - Float32ToStr, Float32ToStrE: -0 is printed as 0 (was 'Sub')
               - Float32ToStrE: zero is printed in scientific notation (0.0E+000),
                 as other numbers (was e.g. '0.00')
@@ -1250,7 +1253,7 @@ begin
    exit(RawZero);
 
  // reduce x into [sqrt(2)/2, sqrt(2)]
- ix := ix + $004AFB0D; // = $3f800000 - $3f3504f3; one constant with non-zero low byte (works around FPC AVR peephole carry bug)
+ ix := ix + $004AFB0D; // = $3f800000 - $3f3504f3; one constant with non-zero low byte (works around FPC AVR peephole carry bug #42204)
  k := k + Int32(ix shr 23) - $7f;
  ix := (ix and $007fffff) + $3f3504f3;
  ui := ix;
@@ -1877,7 +1880,7 @@ begin
 
   // Convert Fractional to String
 
-  // computed in Int16: with Int8 FPC AVR -O2 (peephole) compiled 'LeadingZeroCnt>0' below as '>=0'
+  // computed in Int16: with Int8 FPC AVR -O2 (peephole) compiled 'LeadingZeroCnt>0' below as '>=0' (FPC issue #42197)
   LeadingZeroCnt:=Int8(Int16(decplaces)-Int16(FracDigits));
   if LeadingZeroCnt>0 then
     for i:=0 to LeadingZeroCnt-1 do
@@ -2364,7 +2367,7 @@ begin
     // t_h=ax+bp[k] High
     _iS:= Int32(((UInt32(ix) shr 1) and $fffff000) or $20000000);
     //t_h = sfloat.FromRaw((uint)iS + 0x00400000 + (((uint)k) << 21));
-    t_h:= UInt32(_iS) + (C_00400000 + (UInt32(k) shl 21)); // typed const: works around FPC AVR peephole carry bug
+    t_h:= UInt32(_iS) + (C_00400000 + (UInt32(k) shl 21)); // typed const: works around FPC AVR peephole carry bug #42204
     //t_l = ax - (t_h - sfloat.FromRaw(k == 0 ? BP_0_U32 : BP_1_U32));
     if k = 0 then
       t_l:= Float32Sub(ax, Float32Sub(t_h, BP_0_U32))
